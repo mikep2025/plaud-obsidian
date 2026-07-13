@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd agent template for plaud-ingest (macOS).
+
+  Install:
+    1. Edit the paths below (search for "CHANGE ME").
+    2. Copy to ~/Library/LaunchAgents/com.example.plaud-ingest.plist
+    3. launchctl load ~/Library/LaunchAgents/com.example.plaud-ingest.plist
+
+  Runs every 10 minutes. Adjust StartInterval to taste.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.plaud-ingest</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <!-- CHANGE ME: absolute path to the plaud-ingest script -->
+        <string>/usr/local/bin/plaud-ingest</string>
+        <string>--days</string>
+        <string>1</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <!-- CHANGE ME: absolute path to your Obsidian vault -->
+        <key>VAULT_ROOT</key>
+        <string>/Users/YOU/Obsidian</string>
+        <!-- Make sure the plaud CLI (and node) are resolvable -->
+        <key>PATH</key>
+        <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+    </dict>
+
+    <key>StartInterval</key>
+    <integer>600</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/tmp/plaud-ingest.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/plaud-ingest.err</string>
+</dict>
+</plist>

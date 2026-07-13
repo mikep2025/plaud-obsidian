@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""
+plaud-ingest — pull new Plaud recordings into an Obsidian vault as triage-ready notes.
+
+Built on the OFFICIAL Plaud CLI (`@plaud-ai/cli`, `plaud` on PATH). No reverse-engineered
+tokens. Auth is whatever `plaud login` established (OAuth, stored at ~/.plaud/tokens.json).
+
+Flow:
+  plaud recent -d N  ->  for each NEW recording id (not in ledger):
+    plaud file <id>        (metadata + availability)
+    plaud transcript <id>  (full transcript, official Plaud ASR)
+    plaud summary <id>     (Plaud AI summary, if present)
+  -> write  Inbox/Plaud/<date>-<slug>-<shortid>.md  (status: untriaged)
+  -> record id in ledger so it is never re-imported.
+
+You then triage the Inbox/Plaud/*.md notes flagged `status: untriaged`: extract action
+items, file/link the conversation, and flip `status: triaged`. See TRIAGE.md for a
+ready-to-adapt triage pattern (works well with an LLM assistant, but it is just markdown
+in a folder — triage it however you like).
+
+Design notes: ledger-based and idempotent (a rerun re-imports nothing), append-only run
+log. Stdlib only — no venv, no node_modules, nothing written into the vault except markdown
+plus a dot-prefixed JSON ledger that Obsidian ignores.
+
+Usage:
+  plaud-ingest                 # import last 7 days of new recordings
+  plaud-ingest --days 2        # narrower window (use from a scheduler a few times/day)
+  plaud-ingest --self-test     # write a sample note to a temp dir and print it (no auth, no vault writes)
+  plaud-ingest --sample        # drop ONE clearly-marked sample note into the vault (for trying triage)
+
+Configuration (environment variables):
+  VAULT_ROOT   path to your Obsidian vault   (default: ~/Obsidian)
+  PLAUD_BIN    path to the plaud CLI binary   (default: plaud, resolved on PATH)
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from datetime import date, datetime
+from pathlib import Path
+
+VAULT = Path(os.environ.get("VAULT_ROOT", Path.home() / "Obsidian"))
+DROP = VAULT / "Inbox" / "Plaud"
+LEDGER = DROP / ".ledger.json"
+RUNLOG = DROP / ".runlog.md"
+PLAUD = os.environ.get("PLAUD_BIN", "plaud")
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+ENV = {**os.environ, "NO_COLOR": "1", "FORCE_COLOR": "0"}
+
+
+def run(args, timeout=120):
+    """Run the plaud CLI. Returns (returncode, stdout, stderr)."""
+    try:
+        p = subprocess.run([PLAUD, *args], capture_output=True, text=True,
+                           env=ENV, timeout=timeout)
+        return p.returncode, ANSI.sub("", p.stdout or ""), ANSI.sub("", p.stderr or "")
+    except FileNotFoundError:
+        sys.stderr.write("plaud CLI not found. Install: npm install -g @plaud-ai/cli\n")
+        sys.exit(127)
+    except subprocess.TimeoutExpired:
+        return 4, "", "timeout"
+
+
+def authed():
+    rc, out, _ = run(["me"])
+    return rc == 0
+
+
+def load_ledger():
+    if LEDGER.exists():
+        try:
+            return json.loads(LEDGER.read_text())
+        except Exception:
+            return {}
+    return {}
+
+
+def save_ledger(d):
+    LEDGER.write_text(json.dumps(d, indent=2, sort_keys=True))
+
+
+def slugify(s, n=48):
+    s = (s or "").strip()
+    # Plaud names untitled recordings with a timestamp ("2025-01-05 06:45:35") — don't slugify that
+    if re.match(r"^\d{4}-\d{2}-\d{2}[ T]\d", s) or re.match(r"^\d{4}-\d{2}-\d{2}$", s):
+        return "recording"
+    s = re.sub(r"[^\w\s-]", "", s.lower()).strip()
+    s = re.sub(r"[\s_-]+", "-", s)
+    return (s[:n].strip("-")) or "recording"
+
+
+def parse_recent_ids(days):
+    """Parse `plaud recent` output. Data rows start with two spaces; field 1 is the id."""
+    rc, out, err = run(["recent", "-d", str(days)])
+    if rc != 0:
+        sys.stderr.write(f"plaud recent failed (rc={rc}): {err.strip() or out.strip()}\n")
+        return []
+    ids = []
+    for line in out.splitlines():
+        if not line.startswith("  "):  # header/blank lines have no leading indent
+            continue
+        tok = line.strip().split("  ")[0].split()[0] if line.strip() else ""
+        # id charset is conservative; skips any stray prose rows
+        if re.fullmatch(r"[A-Za-z0-9._:-]{6,}", tok):
+            ids.append(tok)
+    # de-dupe preserving order
+    seen, out_ids = set(), []
+    for i in ids:
+        if i not in seen:
+            seen.add(i); out_ids.append(i)
+    return out_ids
+
+
+def parse_file_meta(file_id):
+    rc, out, _ = run(["file", file_id])
+    meta = {"id": file_id, "name": "", "created_at": "", "duration": "",
+            "transcript": False, "summary": False}
+    if rc != 0:
+        return meta
+    for line in out.splitlines():
+        m = re.match(r"\s*([a-z_]+):\s+(.*)$", line)
+        if not m:
+            continue
+        k, v = m.group(1), m.group(2).strip()
+        if k == "name":
+            meta["name"] = v
+        elif k == "created_at":
+            meta["created_at"] = v
+        elif k == "duration":
+            meta["duration"] = v
+        elif k == "transcript":
+            meta["transcript"] = "available" in v
+        elif k == "summary":
+            meta["summary"] = "available" in v
+    return meta
+
+
+def fetch_to_file(cmd, file_id):
+    with tempfile.NamedTemporaryFile("r", suffix=".txt", delete=False) as tf:
+        tmp = tf.name
+    rc, out, _ = run([cmd, file_id, "-o", tmp])
+    text = ""
+    try:
+        text = Path(tmp).read_text().strip()
+    except Exception:
+        pass
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    return text
+
+
+def recorded_date(meta):
+    raw = meta.get("created_at") or ""
+    m = re.search(r"(\d{4}-\d{2}-\d{2})", raw)
+    return m.group(1) if m else date.today().isoformat()
+
+
+def build_note(meta, transcript, summary, sample=False):
+    rdate = recorded_date(meta)
+    name = meta.get("name") or "Untitled recording"
+    dur = meta.get("duration") or "?"
+    today = date.today().isoformat()
+    banner = ("SAMPLE — delete after testing. " if sample else "")
+    summary_block = summary.strip() if summary.strip() else "_Not summarized by Plaud — summarize from the transcript below._"
+    transcript_block = transcript.strip() if transcript.strip() else "_Transcript not available yet (still processing on Plaud, or out of free transcription minutes)._"
+    fm = [
+        "---",
+        "type: plaud-transcript",
+        f"title: {name}",
+        f"plaud_id: {meta['id']}",
+        f"recorded: {rdate}",
+        f"duration: {dur}",
+        f"captured: {today}",
+        "status: untriaged",
+        f"tags: [plaud, transcript, untriaged{', sample' if sample else ''}]",
+        "---",
+        "",
+        f"# {name}",
+        "",
+        f"> [!info] Plaud capture — {banner}untriaged",
+        f"> Recorded {rdate} · {dur} · Plaud ID `{meta['id']}`",
+        "> Triage: mine this for action items, note any deadlines or follow-ups,",
+        "> then set `status: triaged` in the frontmatter when done.",
+        "",
+        "## Plaud summary",
+        summary_block,
+        "",
+        "## Transcript",
+        transcript_block,
+        "",
+    ]
+    return "\n".join(fm)
+
+
+def write_note(meta, transcript, summary, sample=False):
+    DROP.mkdir(parents=True, exist_ok=True)
+    rdate = recorded_date(meta)
+    short = re.sub(r"[^A-Za-z0-9]", "", meta["id"])[-6:] or "000000"
+    fname = f"{rdate}-{slugify(meta.get('name'))}-{short}.md"
+    path = DROP / fname
+    path.write_text(build_note(meta, transcript, summary, sample=sample))
+    return path
+
+
+def log_run(n, ids):
+    line = f"- {datetime.now().isoformat(timespec='seconds')} — imported {n} new recording(s)"
+    if ids:
+        line += " (" + ", ".join(ids) + ")"
+    with RUNLOG.open("a") as f:
+        f.write(line + "\n")
+
+
+def cmd_ingest(days):
+    if not authed():
+        sys.stderr.write("Not authenticated. Run `plaud login` once, then schedule this.\n")
+        return 0  # no-op so a scheduler does not spam failures pre-login
+    ledger = load_ledger()
+    ids = parse_recent_ids(days)
+    new = [i for i in ids if i not in ledger]
+    imported = []
+    for fid in new:
+        # Cross-machine dedupe. The ledger is a dot-file; if your vault syncs
+        # (Obsidian Sync, iCloud, Dropbox, ...) the .md notes propagate but a
+        # local-only ledger may not. So before writing, check whether a note for
+        # this id already exists in the vault (written on another machine). If so,
+        # adopt it into the local ledger and never rewrite it — a rewrite would
+        # reset status to untriaged and cause the note to be triaged twice.
+        short = re.sub(r"[^A-Za-z0-9]", "", fid)[-6:] or "000000"
+        dup = sorted(DROP.glob(f"*-{short}.md"))
+        if dup:
+            ledger[fid] = {"file": str(dup[0].relative_to(VAULT)),
+                           "captured": date.today().isoformat(),
+                           "name": "", "note": "already in vault (other machine)"}
+            print(f"skip {fid} -> already in vault as {dup[0].name}")
+            continue
+        meta = parse_file_meta(fid)
+        transcript = fetch_to_file("transcript", fid) if meta.get("transcript") else ""
+        summary = fetch_to_file("summary", fid) if meta.get("summary") else ""
+        path = write_note(meta, transcript, summary)
+        ledger[fid] = {"file": str(path.relative_to(VAULT)), "captured": date.today().isoformat(),
+                       "name": meta.get("name", "")}
+        imported.append(fid)
+        print(f"imported {fid} -> {path.relative_to(VAULT)}")
+    save_ledger(ledger)
+    if imported:
+        log_run(len(imported), imported)
+    print(f"done: {len(imported)} new / {len(ids)} seen in last {days}d")
+    return 0
+
+
+SAMPLE_META = {
+    "id": "sample-meeting-001", "name": "Project kickoff — website redesign",
+    "created_at": "2025-01-05T09:12:00Z", "duration": "07:41",
+    "transcript": True, "summary": True,
+}
+SAMPLE_TRANSCRIPT = (
+    "[00:00] You: Kicking off the website redesign with Alex. The current homepage loads slow, "
+    "so performance is the first priority.\n"
+    "[00:48] Alex: I'll audit the largest assets this week and send you a list of what we can drop. "
+    "The hero video is probably the biggest offender.\n"
+    "[02:10] You: Let's lock the new sitemap by Friday so design can start. Also remind me to "
+    "email the copywriter about the About page.\n"
+    "[05:30] Alex: One more thing, the contact form is broken on mobile. Worth fixing before we "
+    "push anything else live."
+)
+SAMPLE_SUMMARY = (
+    "- Website redesign kicked off; performance is the top priority.\n"
+    "- Alex to audit largest assets this week (hero video likely the biggest).\n"
+    "- Open: lock the new sitemap by Friday so design can start.\n"
+    "- Email the copywriter about the About page.\n"
+    "- Contact form broken on mobile — fix before pushing new changes live."
+)
+
+
+def cmd_self_test():
+    note = build_note(SAMPLE_META, SAMPLE_TRANSCRIPT, SAMPLE_SUMMARY, sample=True)
+    tmp = Path(tempfile.gettempdir()) / "plaud-self-test.md"
+    tmp.write_text(note)
+    print(f"# self-test OK — sample note rendered to {tmp} (vault untouched)\n")
+    print(note)
+    return 0
+
+
+def cmd_sample():
+    path = write_note(SAMPLE_META, SAMPLE_TRANSCRIPT, SAMPLE_SUMMARY, sample=True)
+    print(f"sample note written -> {path.relative_to(VAULT)}")
+    print("This is a SAMPLE. Triage it, then delete it.")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Pull new Plaud recordings into an Obsidian vault.")
+    ap.add_argument("--days", type=int, default=7, help="lookback window for `plaud recent` (default 7)")
+    ap.add_argument("--self-test", action="store_true", help="render a sample note to temp dir and print it (no auth, no vault writes)")
+    ap.add_argument("--sample", action="store_true", help="drop one clearly-marked sample note into the vault")
+    a = ap.parse_args()
+    if a.self_test:
+        return cmd_self_test()
+    if a.sample:
+        return cmd_sample()
+    return cmd_ingest(a.days)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
